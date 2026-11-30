@@ -328,6 +328,19 @@ export function createSixHourSprint(p: SixHourParams = DEFAULT_PARAMS): Bot {
     return score;
   };
 
+  /** True when the tape saw a single dump sell of at least bigSellSol
+      inside the entry window. A fresh dump means the sellers are still
+      in control, however good the buy pressure looks on paper, so the
+      entry stays out until the window clears. */
+  const dumpedRecently = (t: CurveTape, now: number): boolean => {
+    const from = now - p.window;
+    for (const tr of t.trades) {
+      if (tr.slot <= from) continue;
+      if (!tr.buy && tr.sol >= p.bigSellSol) return true;
+    }
+    return false;
+  };
+
   /** The entry signal: broad, accelerating buy pressure near the window high. */
   const entryOk = (t: CurveTape, now: number, realSol: number): boolean => {
     if (realSol < p.minRealSol || realSol > p.maxRealSol) return false;
@@ -373,6 +386,7 @@ export function createSixHourSprint(p: SixHourParams = DEFAULT_PARAMS): Bot {
     // The newest quarter must carry the run, and the tape as a whole
     // must clear the quality score on top of the hard gates.
     if (!surgeOk(t, now)) return false;
+    if (dumpedRecently(t, now)) return false;
     if (entryScore(t, now) < p.minScore) return false;
     if (p.dipMax > 0) {
       // Dip-buy: the price ran up, pulled back from the high, and fresh SOL
