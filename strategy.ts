@@ -129,6 +129,9 @@ export const DEFAULT_PARAMS: SixHourParams = {
   maxMainPositions: 5,
   targetCoins: 25,
   targetFills: 240,
+  // Six-hour final window: pace the guardrail probes over 21,600 seconds
+  // of block time, so the bot does not burn its probe budget in the
+  // first hour and still has fresh coins to cover late in the run.
   paceSeconds: 21_600,
   dipMax: 0,
   probeSol: 0.01,
