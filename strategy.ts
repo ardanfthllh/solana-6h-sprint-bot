@@ -18,6 +18,16 @@
 // drawdown 50%). A tiny probe round trip keeps the run on pace for the
 // 20-coin guardrail when the main signal goes quiet.
 //
+// Two extra guards sit on top of the hard gates. A volume-surge filter
+// requires the newest quarter of the entry window to buy harder than
+// the earlier quarters on average, with fresh sells there kept small
+// next to the buys, so the bot does not buy into a tape that is already
+// rolling over. A quality score (breadth, acceleration, surge, position
+// near the window high, 25 points each) must reach 60, so a tape that
+// passes every hard gate on the back of one big wallet still stays out.
+// A curve that already ran once gets a relaxed rise bar for a second
+// leg shortly after an exit.
+//
 // This is the same proven momentum shape as the "Slow Hands" bot that
 // finished its earlier sprint's dev backtest net positive; the pacing
 // target is stretched to the full 6-hour window (paceSeconds 21,600)
@@ -97,6 +107,19 @@ export interface SixHourParams {
   maxProbes: number;
   /** Most SOL at cost across all positions at once. */
   maxExposureSol: number;
+  /** Last-quarter buy SOL must be at least this multiple of the average
+      buy SOL of the earlier quarters in the window (volume surge). */
+  surgeMult: number;
+  /** Sells in the last quarter must be at most this share of buys there. */
+  maxRecentSellShare: number;
+  /** Minimum buys in the last quarter of the window. */
+  minLastQuarterBuys: number;
+  /** Relaxed minimum rise for a re-entry shortly after an exit. */
+  reentryRise: number;
+  /** How long after an exit the relaxed re-entry rise still applies, slots. */
+  reentryWindowSlots: number;
+  /** Minimum quality score (0..100) for an entry to be taken. */
+  minScore: number;
 }
 
 export const DEFAULT_PARAMS: SixHourParams = {
@@ -137,6 +160,20 @@ export const DEFAULT_PARAMS: SixHourParams = {
   probeSol: 0.01,
   maxProbes: 1,
   maxExposureSol: 6,
+  // Volume-surge filter: the newest quarter of the entry window must
+  // buy harder than the earlier quarters on average, with fresh sells
+  // there kept small next to the buys, so the bot does not buy into a
+  // tape that is already rolling over.
+  surgeMult: 1.2,
+  maxRecentSellShare: 0.5,
+  minLastQuarterBuys: 2,
+  // A curve that already proved it can run once gets a lower rise bar
+  // for a second leg shortly after an exit.
+  reentryRise: 0.05,
+  reentryWindowSlots: 300,
+  // Quality score gate: breadth, acceleration, surge and position near
+  // the window high each add up to 25 points; entries need at least 60.
+  minScore: 60,
 };
 
 const LAMPORTS = 1e9;
@@ -199,6 +236,98 @@ export function createSixHourSprint(p: SixHourParams = DEFAULT_PARAMS): Bot {
     return net;
   };
 
+  /** Per-quarter buy/sell stats over the entry window, oldest first.
+      The window is split into four equal parts by slot; the last quarter
+      is where a real run shows up first, so the entry signal requires
+      the newest quarter to be the strongest one. */
+  interface QuarterStats {
+    buys: number;
+    buySol: number;
+    sellSol: number;
+  }
+
+  const windowQuarters = (t: CurveTape, now: number): QuarterStats[] => {
+    const qs: QuarterStats[] = [
+      { buys: 0, buySol: 0, sellSol: 0 },
+      { buys: 0, buySol: 0, sellSol: 0 },
+      { buys: 0, buySol: 0, sellSol: 0 },
+      { buys: 0, buySol: 0, sellSol: 0 },
+    ];
+    const from = now - p.window;
+    const span = p.window / 4;
+    for (const tr of t.trades) {
+      if (tr.slot <= from) continue;
+      const q = Math.min(3, Math.floor((tr.slot - from) / span));
+      const s = qs[q]!;
+      if (tr.buy) {
+        s.buys++;
+        s.buySol += tr.sol;
+      } else {
+        s.sellSol += tr.sol;
+      }
+    }
+    return qs;
+  };
+
+  /** The volume surge filter: the newest quarter must carry the run.
+      It needs enough fresh buys, buy SOL clearly above the earlier
+      quarters' average, and fresh sells kept small next to the buys. */
+  const surgeOk = (t: CurveTape, now: number): boolean => {
+    const qs = windowQuarters(t, now);
+    const last = qs[3]!;
+    if (last.buys < p.minLastQuarterBuys) return false;
+    let earlierBuySol = 0;
+    for (let i = 0; i < 3; i++) earlierBuySol += qs[i]!.buySol;
+    const avgEarlier = earlierBuySol / 3;
+    if (last.buySol < p.surgeMult * avgEarlier) return false;
+    if (last.sellSol > p.maxRecentSellShare * last.buySol) return false;
+    return true;
+  };
+
+  /** Quality score 0..100 for a tape that already passed the hard gates.
+      Four components, 25 points each: breadth (distinct buyers), the
+      acceleration of net inflow (new half vs old half), the volume surge
+      (buys in the newest quarter), and how close the price sits to the
+      window high. A tape can pass every hard gate and still be a weak,
+      one-wallet pump; the score keeps those out. */
+  const entryScore = (t: CurveTape, now: number): number => {
+    const from = now - p.window;
+    const mid = now - p.window / 2;
+    let netOld = 0;
+    let netNew = 0;
+    let high = 0;
+    let last = 0;
+    const buyers = new Set<string>();
+    for (const tr of t.trades) {
+      if (tr.slot <= from) continue;
+      const signed = tr.buy ? tr.sol : -tr.sol;
+      if (tr.slot <= mid) netOld += signed;
+      else netNew += signed;
+      if (tr.buy) buyers.add(tr.user);
+      if (tr.price > high) high = tr.price;
+      last = tr.price;
+    }
+    let score = 0;
+    // Breadth: five or more distinct buyers is a full 25 points.
+    score += Math.min(25, buyers.size * 5);
+    // Acceleration: new-half inflow at least twice the old half is full
+    // marks; a flat or falling inflow still gets partial credit when the
+    // old half was already positive.
+    if (netOld > 0) score += Math.min(25, (netNew / netOld) * 12.5);
+    else if (netNew > 0) score += 25;
+    // Surge: three or more buys in the newest quarter is full marks.
+    const qs = windowQuarters(t, now);
+    score += Math.min(25, qs[3]!.buys * 8);
+    // Position near the high: at the high is full marks, within 5% is
+    // most of it, further back is only a little.
+    if (high > 0) {
+      if (last >= high * 0.99) score += 25;
+      else if (last >= high * 0.95) score += 18;
+      else score += 10;
+    }
+    return score;
+  };
+
   /** The entry signal: broad, accelerating buy pressure near the window high. */
   const entryOk = (t: CurveTape, now: number, realSol: number): boolean => {
     if (realSol < p.minRealSol || realSol > p.maxRealSol) return false;
@@ -237,7 +366,14 @@ export function createSixHourSprint(p: SixHourParams = DEFAULT_PARAMS): Bot {
     if (buySol - sellSol < p.minNetSol) return false;
     if (startPrice <= 0) return false;
     const rise = last / startPrice - 1;
-    if (rise < p.minRise || rise > p.maxRise) return false;
+    // Re-entry shortly after an exit gets a relaxed rise bar: the curve
+    // already proved it can run once, so a smaller second leg is enough.
+    const minRise = now - t.lastExitSlot < p.reentryWindowSlots ? p.reentryRise : p.minRise;
+    if (rise < minRise || rise > p.maxRise) return false;
+    // The newest quarter must carry the run, and the tape as a whole
+    // must clear the quality score on top of the hard gates.
+    if (!surgeOk(t, now)) return false;
+    if (entryScore(t, now) < p.minScore) return false;
     if (p.dipMax > 0) {
       // Dip-buy: the price ran up, pulled back from the high, and fresh SOL
       // is flowing in again over the last quarter of the window.
